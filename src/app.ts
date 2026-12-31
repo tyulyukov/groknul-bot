@@ -85,13 +85,10 @@ class Application {
     logger.info('Shutting down application...');
 
     try {
-      if (this.webhookServer) {
-        await this.webhookServer.stop();
-      }
-
-      if (this.telegramBotService) {
-        await this.telegramBotService.stop();
-      }
+      await Promise.all([
+        this.webhookServer?.stop(),
+        this.telegramBotService?.stop(),
+      ]);
 
       await database.disconnect();
 

@@ -1,13 +1,5 @@
-import {
-  Collection,
-  CreateIndexesOptions,
-  IndexSpecification,
-  ObjectId,
-} from 'mongodb';
-import logger from '../../common/logger.js';
-
-const escapeRegex = (value: string): string =>
-  value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+import type { Database as Sqlite } from 'bun:sqlite';
+import { newId, toDate, type Row } from '../connection.js';
 
 export interface Memory {
   _id?: string;
@@ -19,58 +11,52 @@ export interface Memory {
   updatedAt: Date;
 }
 
+const toMemory = (row: Row): Memory => ({
+  _id: row.id as string,
+  chatTelegramId: row.chat_telegram_id as number,
+  addedByUserTelegramId: row.added_by_user_telegram_id as number,
+  text: row.text as string,
+  sourceMessageTelegramId:
+    (row.source_message_telegram_id as number | null) ?? undefined,
+  createdAt: toDate(row.created_at)!,
+  updatedAt: toDate(row.updated_at)!,
+});
+
 export class MemoryModel {
-  constructor(private collection: Collection<Memory>) {}
+  constructor(private db: Sqlite) {}
 
-  async createIndexes(): Promise<void> {
-    const indexDefinitions: {
-      keys: IndexSpecification;
-      options?: CreateIndexesOptions;
-      description: string;
-    }[] = [
-      {
-        keys: { chatTelegramId: 1, createdAt: 1 },
-        description: 'Lookup memories by chat in chronological order',
-      },
-      {
-        keys: { chatTelegramId: 1, text: 'text' },
-        description: 'Full-text search over memory text within a chat',
-      },
-    ];
-
-    for (const def of indexDefinitions) {
-      try {
-        await this.collection.createIndex(def.keys, def.options);
-        logger.info(`Created Memory index successfully: ${def.description}`);
-      } catch (error) {
-        logger.error(
-          error,
-          `Memory index creation failed (may already exist): ${def.description}`,
-        );
-      }
-    }
-  }
-
-  async addMemory(doc: Omit<Memory, '_id' | 'createdAt' | 'updatedAt'>): Promise<Memory> {
-    const now = new Date();
-    const memory: Memory = {
-      chatTelegramId: doc.chatTelegramId,
-      addedByUserTelegramId: doc.addedByUserTelegramId,
-      text: doc.text.trim(),
-      sourceMessageTelegramId: doc.sourceMessageTelegramId,
-      createdAt: now,
-      updatedAt: now,
-    };
-    await this.collection.insertOne(memory);
-    return memory;
+  async addMemory(
+    doc: Omit<Memory, '_id' | 'createdAt' | 'updatedAt'>,
+  ): Promise<Memory> {
+    const now = Date.now();
+    const text = doc.text.trim();
+    const row = this.db
+      .query<Row, (string | number | null)[]>(
+        `INSERT INTO memories (id, chat_telegram_id, added_by_user_telegram_id,
+           text, text_lower, source_message_telegram_id, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`,
+      )
+      .all(
+        newId(),
+        doc.chatTelegramId,
+        doc.addedByUserTelegramId,
+        text,
+        text.toLowerCase(),
+        doc.sourceMessageTelegramId ?? null,
+        now,
+        now,
+      )[0]!;
+    return toMemory(row);
   }
 
   async listByChat(chatTelegramId: number, limit = 50): Promise<Memory[]> {
-    return this.collection
-      .find({ chatTelegramId })
-      .sort({ createdAt: 1 })
-      .limit(limit)
-      .toArray();
+    return this.db
+      .query<Row, number[]>(
+        `SELECT * FROM memories WHERE chat_telegram_id = ?
+         ORDER BY created_at, id LIMIT ?`,
+      )
+      .all(chatTelegramId, limit)
+      .map(toMemory);
   }
 
   async searchByChat(
@@ -78,29 +64,20 @@ export class MemoryModel {
     query: string | undefined,
     limit = 20,
   ): Promise<Memory[]> {
-    const filter: Record<string, unknown> = { chatTelegramId };
-    if (query?.trim()) {
-      filter.text = { $regex: escapeRegex(query.trim()), $options: 'i' };
-    }
-
-    return this.collection
-      .find(filter)
-      .sort({ createdAt: -1 })
-      .limit(limit)
-      .toArray();
+    return this.db
+      .query<Row, (string | number)[]>(
+        `SELECT * FROM memories
+         WHERE chat_telegram_id = ? AND instr(text_lower, ?) > 0
+         ORDER BY created_at DESC, id DESC LIMIT ?`,
+      )
+      .all(chatTelegramId, query?.trim().toLowerCase() ?? '', limit)
+      .map(toMemory);
   }
 
   async deleteById(chatTelegramId: number, id: string): Promise<boolean> {
-    let objectId: ObjectId;
-    try {
-      objectId = new ObjectId(id);
-    } catch {
-      return false;
-    }
-    const res = await this.collection.deleteOne({
-      _id: objectId as unknown as string,
-      chatTelegramId,
-    });
-    return res.deletedCount === 1;
+    const { changes } = this.db
+      .query('DELETE FROM memories WHERE id = ? AND chat_telegram_id = ?')
+      .run(id.toLowerCase(), chatTelegramId);
+    return changes === 1;
   }
 }

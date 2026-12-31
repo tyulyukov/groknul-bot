@@ -1,5 +1,5 @@
-import { Collection, CreateIndexesOptions, IndexSpecification } from 'mongodb';
-import logger from '../../common/logger.js';
+import type { Database as Sqlite } from 'bun:sqlite';
+import { newId, toDate, type Row } from '../connection.js';
 
 export interface TelegramUserHistory {
   username?: string | null;
@@ -24,11 +24,33 @@ export interface TelegramUser {
   updatedAt: Date;
 }
 
+export const toTelegramUser = (row: Row): TelegramUser => ({
+  _id: row.id as string,
+  telegramId: row.telegram_id as number,
+  username: row.username as string | null,
+  firstName: row.first_name as string | null,
+  lastName: row.last_name as string | null,
+  isBot: row.is_bot === 1,
+  isPremium: row.is_premium === 1,
+  languageCode: row.language_code as string | null,
+  history: (JSON.parse(row.history as string) as TelegramUserHistory[]).map(
+    (entry) => ({ ...entry, timestamp: new Date(entry.timestamp) }),
+  ),
+  createdAt: toDate(row.created_at)!,
+  updatedAt: toDate(row.updated_at)!,
+});
+
 export class TelegramUserModel {
-  constructor(private collection: Collection<TelegramUser>) {}
+  constructor(private db: Sqlite) {}
 
   async findByTelegramId(telegramId: number): Promise<TelegramUser | null> {
-    return await this.collection.findOne({ telegramId });
+    const row = this.db
+      .query<
+        Row,
+        [number]
+      >('SELECT * FROM telegram_users WHERE telegram_id = ?')
+      .get(telegramId);
+    return row ? toTelegramUser(row) : null;
   }
 
   async upsertUser(userData: Partial<TelegramUser>): Promise<TelegramUser> {
@@ -63,71 +85,45 @@ export class TelegramUserModel {
           timestamp: now,
         };
 
-        await this.collection.updateOne(
-          { telegramId: userData.telegramId },
-          {
-            $set: {
-              username: userData.username ?? null,
-              firstName: userData.firstName ?? null,
-              lastName: userData.lastName ?? null,
-              isPremium: (userData.isPremium ?? false) === true,
-              languageCode: userData.languageCode ?? null,
-              updatedAt: now,
-            },
-            $push: { history: historyEntry },
-          },
-        );
+        this.db
+          .query(
+            `UPDATE telegram_users SET username = ?, first_name = ?,
+               last_name = ?, is_premium = ?, language_code = ?, history = ?,
+               updated_at = ?
+             WHERE telegram_id = ?`,
+          )
+          .run(
+            userData.username ?? null,
+            userData.firstName ?? null,
+            userData.lastName ?? null,
+            userData.isPremium === true ? 1 : 0,
+            userData.languageCode ?? null,
+            JSON.stringify([...existingUser.history, historyEntry]),
+            now.getTime(),
+            userData.telegramId!,
+          );
       }
-
-      const updatedUser = await this.findByTelegramId(userData.telegramId!);
-      if (!updatedUser) {
-        throw new Error('Failed to retrieve updated user');
-      }
-      return updatedUser;
     } else {
-      const newUser: TelegramUser = {
-        telegramId: userData.telegramId!,
-        username: userData.username ?? null,
-        firstName: userData.firstName ?? null,
-        lastName: userData.lastName ?? null,
-        isBot: userData.isBot || false,
-        isPremium: (userData.isPremium ?? false) === true,
-        languageCode: userData.languageCode ?? null,
-        history: [],
-        createdAt: now,
-        updatedAt: now,
-      };
-
-      await this.collection.insertOne(newUser);
-      return newUser;
-    }
-  }
-
-  async createIndexes(): Promise<void> {
-    const indexDefinitions: {
-      keys: IndexSpecification;
-      options?: CreateIndexesOptions;
-      description: string;
-    }[] = [
-      {
-        keys: { telegramId: 1 },
-        options: { unique: true },
-        description: 'Primary lookup index',
-      },
-    ];
-
-    for (const def of indexDefinitions) {
-      try {
-        await this.collection.createIndex(def.keys, def.options);
-        logger.info(
-          `Created TelegramUser index successfully: ${def.description}`,
+      this.db
+        .query(
+          `INSERT INTO telegram_users (id, telegram_id, username, first_name,
+             last_name, is_bot, is_premium, language_code, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          newId(),
+          userData.telegramId!,
+          userData.username ?? null,
+          userData.firstName ?? null,
+          userData.lastName ?? null,
+          userData.isBot ? 1 : 0,
+          userData.isPremium === true ? 1 : 0,
+          userData.languageCode ?? null,
+          now.getTime(),
+          now.getTime(),
         );
-      } catch (error) {
-        logger.error(
-          error,
-          `TelegramUser index creation failed (may already exist): ${def.description}`,
-        );
-      }
     }
+
+    return (await this.findByTelegramId(userData.telegramId!))!;
   }
 }

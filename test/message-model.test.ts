@@ -1,376 +1,272 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { openDatabase } from '../src/database/connection.js';
+import { MemoryModel } from '../src/database/models/Memory.js';
 import { MessageModel, type Message } from '../src/database/models/Message.js';
+import { SummaryModel } from '../src/database/models/Summary.js';
+import { TelegramUserModel } from '../src/database/models/TelegramUser.js';
+import { sqliteSessions } from '../src/database/session-storage.js';
 
-const createMessage = (overrides: Partial<Message> = {}): Message => ({
-  telegramId: 10,
-  chatTelegramId: -100,
-  userTelegramId: 42,
-  text: 'hello',
-  sentAt: new Date('2026-01-01T00:00:00.000Z'),
-  edits: [],
-  reactions: [],
-  messageType: 'text',
-  payload: {},
-  createdAt: new Date('2026-01-01T00:00:00.000Z'),
-  updatedAt: new Date('2026-01-01T00:00:00.000Z'),
-  ...overrides,
-});
+const CHAT = -100123;
 
-type UpdateCall = {
-  filter: unknown;
-  update: unknown;
-  options?: unknown;
+const setup = () => {
+  const db = openDatabase(':memory:');
+  const messages = new MessageModel(db);
+  const save = (telegramId: number, overrides: Partial<Message> = {}) =>
+    messages.saveMessage({
+      telegramId,
+      chatTelegramId: CHAT,
+      userTelegramId: 42,
+      text: `message ${telegramId}`,
+      sentAt: new Date(Date.UTC(2026, 0, 1, 0, telegramId)),
+      messageType: 'text',
+      payload: { message_id: telegramId },
+      ...overrides,
+    });
+  return { db, messages, users: new TelegramUserModel(db), save };
 };
 
-class FakeMessageCollection {
-  updateCalls: UpdateCall[] = [];
-  createIndexCalls: { keys: unknown; options?: unknown }[] = [];
-  dropIndexCalls: string[] = [];
-  aggregateResult: unknown[] = [];
-  lastPipeline: unknown[] = [];
-  findOneResult: Partial<Message> | null = null;
-  findOneCall: { filter: unknown; options?: unknown } | undefined;
+const ids = (found: { telegramId: number }[]) => found.map((m) => m.telegramId);
 
-  updateOne(filter: unknown, update: unknown, options?: unknown) {
-    this.updateCalls.push({ filter, update, options });
-    return Promise.resolve({
-      matchedCount: 1,
-      modifiedCount: 1,
-      upsertedCount: 0,
-    });
-  }
+test('saveMessage upserts by telegram id within chat and keeps edits and reactions', async () => {
+  const { messages, save } = setup();
+  const first = await save(1, { text: 'before' });
+  await save(1, { chatTelegramId: -5, text: 'other chat' });
+  await messages.editMessage(1, CHAT, 'edited');
+  await messages.updateReactions(1, CHAT, 7, [{ emoji: '🔥' }], []);
+  const again = await save(1, { text: 'after' });
 
-  aggregate<T>(pipeline: unknown[]) {
-    this.lastPipeline = pipeline;
-    return {
-      toArray: async () => this.aggregateResult as T[],
-    };
-  }
+  assert.equal(again._id, first._id);
+  assert.equal(again.text, 'after');
+  assert.equal(again.edits[0]?.text, 'before');
+  assert.equal(again.reactions[0]?.emoji, '🔥');
+  assert.equal(await messages.countAllMessages(), 2);
+  assert.equal(await messages.countMessages(CHAT), 1);
+});
 
-  findOne(filter: unknown, options?: unknown) {
-    this.findOneCall = { filter, options };
-    return Promise.resolve(this.findOneResult);
-  }
+test('messages are populated with author, reply, forward and reaction users', async () => {
+  const { messages, users, save } = setup();
+  await users.upsertUser({ telegramId: 42, username: 'author' });
+  await users.upsertUser({ telegramId: 43, username: 'other', isBot: true });
+  await save(1, { userTelegramId: 43 });
+  await save(2, {
+    replyToMessageTelegramId: 1,
+    forwardFromUserTelegramId: 43,
+    forwardOrigin: { type: 'user' },
+  });
+  await messages.updateReactions(2, CHAT, 43, [{ emoji: '👍' }], []);
 
-  createIndex(keys: unknown, options?: unknown) {
-    this.createIndexCalls.push({ keys, options });
-    return Promise.resolve('index_name');
-  }
+  const message = (await messages.findByMessageTelegramId(2, CHAT))!;
+  assert.equal(message.user?.username, 'author');
+  assert.equal(message.replyToMessage?.telegramId, 1);
+  assert.equal(message.replyToMessage?.user?.username, 'other');
+  assert.equal(message.forwardFromUser?.isBot, true);
+  assert.equal(message.reactions[0]?.user?.username, 'other');
+  assert.ok(message.reactions[0]?.addedAt instanceof Date);
+  assert.deepEqual(message.forwardOrigin, { type: 'user' });
+  assert.equal((await messages.findByDbId(message._id!))?.telegramId, 2);
+  assert.equal(await messages.findByDbId('nope'), null);
+});
 
-  dropIndex(name: string) {
-    this.dropIndexCalls.push(name);
-    return Promise.resolve({ ok: 1 });
-  }
+test('reactions are added, removed and replaced per user', async () => {
+  const { messages, save } = setup();
+  await save(1);
+  await messages.updateReactions(
+    1,
+    CHAT,
+    7,
+    [{ emoji: '🔥' }, { emoji: '👍' }],
+    [],
+  );
+  await messages.updateReactions(1, CHAT, 8, [{ emoji: '🔥' }], []);
+  await messages.updateReactions(1, CHAT, 7, [], [{ emoji: '🔥' }]);
+  const emojis = async () =>
+    (await messages.findByMessageTelegramId(1, CHAT))!.reactions.map(
+      (r) => `${r.userTelegramId}${r.emoji}`,
+    );
+  assert.deepEqual(await emojis(), ['7👍', '8🔥']);
+  await messages.replaceUserReactions(1, CHAT, 7, [{ emoji: '💩' }]);
+  assert.deepEqual(await emojis(), ['8🔥', '7💩']);
+  await assert.rejects(
+    messages.updateReactions(99, CHAT, 7, [], []),
+    /Message not found/,
+  );
+});
 
-  countDocuments() {
-    return Promise.resolve(0);
-  }
-}
+test('searchMessages is case-insensitive for Cyrillic and treats metacharacters literally', async () => {
+  const { messages, save } = setup();
+  await save(1, { text: 'ПРИВЕТ, Їжак' });
+  await save(2, { text: 'a+b?(test) 100%' });
+  await save(3, { text: undefined });
+  const search = async (query: string) =>
+    ids(
+      await messages.searchMessages({ chatTelegramId: CHAT, query, limit: 5 }),
+    );
 
-test('saveMessage upserts by telegram id within chat', async () => {
-  const collection = new FakeMessageCollection();
-  const model = new MessageModel(collection as never);
+  assert.deepEqual(await search('привет'), [1]);
+  assert.deepEqual(await search('їЖАК'), [1]);
+  assert.deepEqual(await search('A+B?(test)'), [2]);
+  assert.deepEqual(await search('100%'), [2]);
+  assert.deepEqual(await search('a.b'), []);
+  await messages.editMessage(1, CHAT, 'Пока');
+  assert.deepEqual(await search('привет'), []);
+  assert.deepEqual(await search('ПОКА'), [1]);
+});
 
-  const saved = await model.saveMessage({
-    telegramId: 123,
-    chatTelegramId: -100123,
-    userTelegramId: 99,
-    text: 'same telegram id in one chat',
-    sentAt: new Date('2026-06-19T08:00:00.000Z'),
+test('messages are filtered, ordered and paginated', async () => {
+  const { messages, save } = setup();
+  for (let i = 1; i <= 6; i++) await save(i, { userTelegramId: i % 2 ? 1 : 2 });
+
+  assert.deepEqual(ids(await messages.getRecentMessages(CHAT, 2)), [6, 5]);
+  assert.deepEqual(ids(await messages.getMessagesBefore(CHAT, 4, 2)), [3, 2]);
+  assert.deepEqual(
+    ids(await messages.getMessagesAscending(CHAT, 1, 2)),
+    [2, 3],
+  );
+  const at = (minute: number) => new Date(Date.UTC(2026, 0, 1, 0, minute));
+  assert.deepEqual(
+    ids(
+      await messages.searchMessages({
+        chatTelegramId: CHAT,
+        since: at(2),
+        until: at(5),
+        fromUserTelegramId: 1,
+        limit: 10,
+      }),
+    ),
+    [5, 3],
+  );
+});
+
+test('markDeleted and context updates persist, raw lookup returns the payload', async () => {
+  const { messages, save } = setup();
+  await save(1);
+  await messages.markDeleted(1, CHAT);
+  await messages.updateMessageContext(1, CHAT, 'a photo');
+  const message = (await messages.findByMessageTelegramId(1, CHAT))!;
+  assert.equal(message.isDeleted, true);
+  assert.equal(message.context, 'a photo');
+  assert.deepEqual(await messages.findRawByMessageTelegramId(1, CHAT), {
+    telegramId: 1,
+    sentAt: new Date(Date.UTC(2026, 0, 1, 0, 1)),
     messageType: 'text',
-    payload: { message_id: 123 },
-  });
-
-  assert.equal(saved.telegramId, 123);
-  assert.equal(collection.updateCalls.length, 1);
-  assert.deepEqual(collection.updateCalls[0]?.filter, {
-    telegramId: 123,
-    chatTelegramId: -100123,
-  });
-  assert.deepEqual(collection.updateCalls[0]?.options, { upsert: true });
-});
-
-test('editMessage updates by telegram id within chat', async () => {
-  const collection = new FakeMessageCollection();
-  collection.aggregateResult = [
-    createMessage({
-      telegramId: 123,
-      chatTelegramId: -100123,
-      text: 'before',
-      edits: [],
-    }),
-  ];
-  const model = new MessageModel(collection as never);
-
-  await model.editMessage(123, -100123, 'after');
-
-  assert.equal(collection.updateCalls.length, 1);
-  assert.deepEqual(collection.updateCalls[0]?.filter, {
-    telegramId: 123,
-    chatTelegramId: -100123,
+    payload: { message_id: 1 },
   });
 });
 
-test('createIndexes drops the legacy global telegramId index and keeps compound uniqueness', async () => {
-  const collection = new FakeMessageCollection();
-  const model = new MessageModel(collection as never);
-
-  await model.createIndexes();
-
-  assert.deepEqual(collection.dropIndexCalls, ['telegramId_1']);
-  assert.ok(
-    collection.createIndexCalls.some(
-      (call) =>
-        JSON.stringify(call.keys) ===
-          JSON.stringify({ telegramId: 1, chatTelegramId: 1 }) &&
-        JSON.stringify(call.options) === JSON.stringify({ unique: true }),
-    ),
-  );
-  assert.equal(
-    collection.createIndexCalls.some(
-      (call) =>
-        JSON.stringify(call.keys) === JSON.stringify({ telegramId: 1 }) &&
-        JSON.stringify(call.options) === JSON.stringify({ unique: true }),
-    ),
-    false,
-  );
-  assert.ok(
-    collection.createIndexCalls.some(
-      (call) =>
-        JSON.stringify(call.keys) ===
-        JSON.stringify({ chatTelegramId: 1, telegramId: -1 }),
-    ),
-  );
-});
-
-test('searchMessages escapes regex metacharacters in user query', async () => {
-  const collection = new FakeMessageCollection();
-  const model = new MessageModel(collection as never);
-
-  await model.searchMessages({
-    chatTelegramId: -100,
-    query: 'a+b?(test)',
-    limit: 5,
+test('getChatStats groups by local day and hour, excludes a user and honours an exclusive until', async () => {
+  const { messages, users, save } = setup();
+  await users.upsertUser({
+    telegramId: 1,
+    username: 'stasik',
+    firstName: 'Стасік',
   });
-
-  const pipeline = (collection as unknown as { lastPipeline: unknown[] })
-    .lastPipeline;
-  assert.deepEqual(pipeline[0], {
-    $match: {
-      chatTelegramId: -100,
-      text: { $regex: 'a\\+b\\?\\(test\\)', $options: 'i' },
-    },
+  const at = (iso: string, userTelegramId = 1) => ({
+    sentAt: new Date(iso),
+    userTelegramId,
   });
-});
+  await save(1, at('2026-06-24T21:30:00Z'));
+  await save(2, at('2026-06-25T10:00:00Z'));
+  await save(3, at('2026-06-25T10:59:59Z', 2));
+  await save(4, at('2026-06-25T10:30:00Z', 999));
+  await save(5, at('2026-06-25T21:00:00Z'));
 
-test('searchMessages paginates deterministically by telegram message id', async () => {
-  const collection = new FakeMessageCollection();
-  const model = new MessageModel(collection as never);
-
-  await model.searchMessages({
-    chatTelegramId: -100,
-    beforeMessageTelegramId: 123,
-    limit: 31,
-  });
-
-  assert.deepEqual(collection.lastPipeline.slice(0, 3), [
-    {
-      $match: {
-        chatTelegramId: -100,
-        telegramId: { $lt: 123 },
-      },
-    },
-    { $sort: { telegramId: -1 } },
-    { $limit: 31 },
-  ]);
-});
-
-test('getMessagesBefore reads messages above the trigger by telegram id', async () => {
-  const collection = new FakeMessageCollection();
-  const model = new MessageModel(collection as never);
-
-  await model.getMessagesBefore(-100, 123, 10);
-
-  assert.deepEqual(collection.lastPipeline.slice(0, 2), [
-    {
-      $match: {
-        chatTelegramId: -100,
-        telegramId: { $lt: 123 },
-      },
-    },
-    { $sort: { telegramId: -1 } },
-  ]);
-  assert.deepEqual(collection.lastPipeline[2], { $limit: 10 });
-});
-
-test('findRawByMessageTelegramId reads only raw payload fields', async () => {
-  const collection = new FakeMessageCollection();
-  collection.findOneResult = {
-    telegramId: 123,
-    sentAt: new Date('2026-06-25T10:00:00.000Z'),
-    messageType: 'poll',
-    payload: { message: { poll: { question: 'Дата для дс' } } },
-  };
-  const model = new MessageModel(collection as never);
-
-  const raw = await model.findRawByMessageTelegramId(123, -100);
-
-  assert.deepEqual(raw, {
-    telegramId: 123,
-    sentAt: new Date('2026-06-25T10:00:00.000Z'),
-    messageType: 'poll',
-    payload: { message: { poll: { question: 'Дата для дс' } } },
-  });
-  assert.deepEqual(collection.findOneCall, {
-    filter: { telegramId: 123, chatTelegramId: -100 },
-    options: {
-      projection: {
-        _id: 0,
-        telegramId: 1,
-        sentAt: 1,
-        messageType: 1,
-        payload: 1,
-      },
-    },
-  });
-});
-
-test('getChatStats aggregates stored messages with user and hourly breakdowns', async () => {
-  const collection = new FakeMessageCollection();
-  collection.aggregateResult = [
-    {
-      totals: [
-        {
-          totalMessages: 4,
-          firstSentAt: new Date('2026-06-25T08:00:00.000Z'),
-          lastSentAt: new Date('2026-06-25T10:00:00.000Z'),
-        },
-      ],
-      byDay: [{ _id: '2026-06-25', count: 4 }],
-      topUsers: [
-        {
-          _id: 111,
-          count: 3,
-          user: {
-            username: 'stasik',
-            firstName: 'Стасік',
-            lastName: 'Thumb',
-            isBot: false,
-          },
-        },
-      ],
-      peakHours: [{ _id: '2026-06-25 13:00', count: 2 }],
-    },
-  ];
-  const model = new MessageModel(collection as never);
-
-  const stats = await model.getChatStats({
-    chatTelegramId: -100,
-    since: new Date('2026-06-24T21:00:00.000Z'),
-    until: new Date('2026-06-25T21:00:00.000Z'),
+  const stats = await messages.getChatStats({
+    chatTelegramId: CHAT,
+    since: new Date('2026-06-24T21:00:00Z'),
+    until: new Date('2026-06-25T21:00:00Z'),
     timeZone: 'Europe/Kiev',
     dayLimit: 7,
-    topUsersLimit: 5,
-    topHoursLimit: 3,
+    topUsersLimit: 1,
+    topHoursLimit: 1,
     excludeUserTelegramId: 999,
   });
 
   assert.deepEqual(stats, {
-    totalMessages: 4,
-    firstSentAt: new Date('2026-06-25T08:00:00.000Z'),
-    lastSentAt: new Date('2026-06-25T10:00:00.000Z'),
-    byDay: [{ day: '2026-06-25', count: 4 }],
+    totalMessages: 3,
+    firstSentAt: new Date('2026-06-24T21:30:00Z'),
+    lastSentAt: new Date('2026-06-25T10:59:59Z'),
+    byDay: [{ day: '2026-06-25', count: 3 }],
     topUsers: [
       {
-        userTelegramId: 111,
+        userTelegramId: 1,
         username: 'stasik',
         firstName: 'Стасік',
-        lastName: 'Thumb',
+        lastName: undefined,
         isBot: false,
-        count: 3,
+        count: 2,
       },
     ],
     peakHours: [{ hour: '2026-06-25 13:00', count: 2 }],
   });
-  assert.deepEqual(collection.lastPipeline[0], {
-    $match: {
-      chatTelegramId: -100,
-      sentAt: {
-        $gte: new Date('2026-06-24T21:00:00.000Z'),
-        $lt: new Date('2026-06-25T21:00:00.000Z'),
-      },
-      userTelegramId: { $ne: 999 },
-    },
+
+  const kathmandu = await messages.getChatStats({
+    chatTelegramId: CHAT,
+    timeZone: 'Asia/Kathmandu',
+    dayLimit: 7,
+    topUsersLimit: 5,
+    topHoursLimit: 10,
   });
-  assert.deepEqual(collection.lastPipeline[1], {
-    $facet: {
-      totals: [
-        {
-          $group: {
-            _id: null,
-            totalMessages: { $sum: 1 },
-            firstSentAt: { $min: '$sentAt' },
-            lastSentAt: { $max: '$sentAt' },
-          },
-        },
-      ],
-      byDay: [
-        {
-          $group: {
-            _id: {
-              $dateToString: {
-                format: '%Y-%m-%d',
-                date: '$sentAt',
-                timezone: 'Europe/Kiev',
-              },
-            },
-            count: { $sum: 1 },
-          },
-        },
-        { $sort: { _id: -1 } },
-        { $limit: 7 },
-      ],
-      topUsers: [
-        { $group: { _id: '$userTelegramId', count: { $sum: 1 } } },
-        { $sort: { count: -1, _id: 1 } },
-        { $limit: 5 },
-        {
-          $lookup: {
-            from: 'telegramusers',
-            localField: '_id',
-            foreignField: 'telegramId',
-            as: 'user',
-          },
-        },
-        { $addFields: { user: { $arrayElemAt: ['$user', 0] } } },
-        {
-          $project: {
-            _id: 1,
-            count: 1,
-            'user.username': 1,
-            'user.firstName': 1,
-            'user.lastName': 1,
-            'user.isBot': 1,
-          },
-        },
-      ],
-      peakHours: [
-        {
-          $group: {
-            _id: {
-              $dateToString: {
-                format: '%Y-%m-%d %H:00',
-                date: '$sentAt',
-                timezone: 'Europe/Kiev',
-              },
-            },
-            count: { $sum: 1 },
-          },
-        },
-        { $sort: { count: -1, _id: -1 } },
-        { $limit: 3 },
-      ],
-    },
+  assert.equal(kathmandu.totalMessages, 5);
+  assert.deepEqual(kathmandu.peakHours[0], {
+    hour: '2026-06-25 16:00',
+    count: 2,
   });
+});
+
+test('user history records the previous identity only on change', async () => {
+  const { users } = setup();
+  await users.upsertUser({ telegramId: 1, username: 'old' });
+  await users.upsertUser({ telegramId: 1, username: 'old' });
+  const user = await users.upsertUser({ telegramId: 1, username: 'new' });
+  assert.equal(user.username, 'new');
+  assert.equal(user.history.length, 1);
+  assert.equal(user.history[0]?.username, 'old');
+  assert.ok(user.history[0]?.timestamp instanceof Date);
+});
+
+test('memories, summaries and sessions round-trip', async () => {
+  const { db } = setup();
+  const memories = new MemoryModel(db);
+  const memory = await memories.addMemory({
+    chatTelegramId: CHAT,
+    addedByUserTelegramId: 1,
+    text: '  Любит Чай ',
+  });
+  assert.equal(memory.text, 'Любит Чай');
+  assert.equal((await memories.searchByChat(CHAT, 'чай')).length, 1);
+  assert.equal((await memories.searchByChat(CHAT, undefined)).length, 1);
+  assert.equal(await memories.deleteById(-1, memory._id!), false);
+  assert.equal(await memories.deleteById(CHAT, memory._id!), true);
+
+  const summaries = new SummaryModel(db);
+  for (const summary of ['a', 'b']) {
+    await summaries.upsertSummary({
+      chatTelegramId: CHAT,
+      level: 0,
+      index: 0,
+      summary,
+    });
+  }
+  await summaries.upsertSummary({
+    chatTelegramId: CHAT,
+    level: 0,
+    index: 1,
+    summary: 'c',
+  });
+  assert.deepEqual(
+    (await summaries.getByLevelAscending(CHAT, 0)).map((s) => s.summary),
+    ['b', 'c'],
+  );
+  assert.equal(
+    (await summaries.getRangeByLevelAscending(CHAT, 0, 1, 5))[0]?.summary,
+    'c',
+  );
+
+  const sessions = sqliteSessions<{ n: number }>(db);
+  await sessions.write('1', { n: 1 });
+  await sessions.write('1', { n: 2 });
+  assert.deepEqual(await sessions.read('1'), { n: 2 });
+  await sessions.delete('1');
+  assert.equal(await sessions.read('1'), undefined);
 });

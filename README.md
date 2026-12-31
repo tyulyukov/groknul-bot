@@ -1,6 +1,6 @@
 # Groknul Bot
 
-A bold, opinionated, yet helpful Telegram bot that observes group conversations, saves all messages (with edit history and reactions) to MongoDB, and generates AI-powered replies when mentioned or replied to.
+A bold, opinionated, yet helpful Telegram bot that observes group conversations, saves all messages (with edit history and reactions) to SQLite, and generates AI-powered replies when mentioned or replied to.
 
 The name is inspired by Twitter/X’s Grok. "groknul" also playfully echoes the Russian "грохнул".
 
@@ -26,9 +26,9 @@ The name is inspired by Twitter/X’s Grok. "groknul" also playfully echoes the 
 
 ## Tech Stack
 
-- **Runtime**: Node.js 18+ with TypeScript
-- **Bot framework**: grammY + `hydrate`, `parse-mode`, `auto-retry`, `throttler`, Mongo session storage
-- **Database**: MongoDB (messages, users, memories, summaries)
+- **Runtime**: Bun 1.4+ running TypeScript directly
+- **Bot framework**: grammY + `hydrate`, `parse-mode`, `auto-retry`, `throttler`, SQLite session storage
+- **Database**: embedded SQLite (messages, users, memories, summaries)
 - **Local media processing**: `faster-whisper` + `ffmpeg` in Docker for transcripts and video frame extraction
 - **AI (OpenRouter)**:
   - Reply: `openai/gpt-6.1-sol`
@@ -38,14 +38,14 @@ The name is inspired by Twitter/X’s Grok. "groknul" also playfully echoes the 
   - Summarization & Vision: `openai/gpt-6-luna`
   - Optional Codex OAuth first for `openai/...` models, with OpenRouter fallback
   - Web search: self-hosted SearXNG
-- **Server**: Hono (Node) for webhook endpoints
+- **Server**: Hono for webhook endpoints
 - **Logging**: Pino
 
 ## Setup
 
 ### 1. Environment Variables
 
-Create `.env` with:
+Create the local database directory with `mkdir -p .data`, then create `.env` with:
 
 ```bash
 # Telegram Bot Configuration
@@ -73,14 +73,14 @@ CODEX_ACCESS_TOKEN=your_codex_access_token_here              # optional
 CODEX_AUTH_FILE=/path/to/.codex/auth.json                    # optional, overrides ~/.codex/auth.json
 
 # Codex OAuth Configuration
-# Device-code login credentials are stored in MongoDB (collection: codexauth) so
+# Device-code login credentials are stored in SQLite (table: codex_auth) so
 # they persist across container redeploys; there is no auth file to configure.
 CODEX_OAUTH_ISSUER=https://auth.openai.com
 CODEX_OAUTH_CLIENT_ID=app_EMoamEEZ73f0CkXaXp7hrann
 CODEX_CHATGPT_BASE_URL=https://chatgpt.com/backend-api
 
-# MongoDB Configuration
-MONGODB_URI=mongodb://localhost:27017/groknul-bot-db
+# SQLite database file, defaults to /data/groknul.db
+SQLITE_PATH=.data/groknul.db
 
 # Optional local media processing overrides
 WHISPER_MODEL=base
@@ -94,25 +94,19 @@ FFMPEG_TIMEOUT_MS=60000
 ### 2. Installation
 
 ```bash
-npm install
+bun install
 ```
 
-### 3. Build
+### 3. Run
 
 ```bash
-npm run build
-```
-
-### 4. Run
-
-```bash
-npm start
+bun start
 ```
 
 For development:
 
 ```bash
-npm run dev
+bun dev
 ```
 
 ## Usage
@@ -140,7 +134,7 @@ Owner‑only Codex OAuth commands (private chat only, hard-gated to Telegram use
 - `/codex_connect` — Start ChatGPT/Codex device-code login
 - `/codex_disconnect` — Remove stored Codex OAuth credentials
 
-Credentials (including rotated refresh tokens) are stored in MongoDB, so a Codex login survives redeploys and you do not need to reconnect after each deploy.
+Credentials (including rotated refresh tokens) are stored in SQLite, so a Codex login survives redeploys and you do not need to reconnect after each deploy.
 
 ### Triggering Responses
 
@@ -180,4 +174,17 @@ Set `TELEGRAM_BOT_MODE=polling` and run the bot. No additional server setup requ
 
 ### Local Media Processing
 
+SearXNG starts on the first web search and stops after 3 idle minutes. Media without an audio stream, such as GIFs, skips Whisper.
+
 The Docker image installs `ffmpeg` and a CPU `faster-whisper` environment, then preloads `WHISPER_MODEL` during the image build. At runtime each transcribable media message runs one Python Whisper subprocess. This keeps deployment simple for low-volume group chats; high-volume deployments should replace it with a persistent transcription worker or queue.
+
+## Deploying on Railway
+
+The bot keeps everything in one SQLite file and makes no network calls while idle, so Railway's Serverless setting can stop it between messages. Telegram's next webhook wakes it.
+
+- Mount a volume at `/data`. The bot does not start without one.
+- Run one replica.
+- Turn on Serverless in the service settings.
+- Set the deployment draining time to 30 seconds, so replies in progress can finish on a redeploy.
+
+To move from MongoDB, set `MONGODB_URI` for the first start. The bot copies every collection in one transaction, checks the counts, and exits without writing anything if a step fails. Stop the old deployment first: Telegram holds updates until the new one answers, and messages the old one saves after the copy starts are lost. Set it before the first start: a bot that has already saved something can no longer import. If you go back to the MongoDB version, delete `/data/groknul.db*` before trying again. Remove `MONGODB_URI` once the log shows `Imported data from MongoDB`.

@@ -1,5 +1,6 @@
 import type { Config } from '../common/config.js';
 import logger from '../common/logger.js';
+import type { SearxngProcess } from './searxng-process.service.js';
 
 export interface WebSearchInput {
   chatTelegramId: number;
@@ -56,6 +57,7 @@ export class SearxngSearchService {
   constructor(
     private readonly options: Config['searxng'],
     private readonly fetcher: typeof fetch = fetch,
+    private readonly process?: Pick<SearxngProcess, 'ensureRunning'>,
   ) {}
 
   async search(input: WebSearchInput): Promise<WebSearchResult> {
@@ -79,6 +81,8 @@ export class SearxngSearchService {
     if (limited) return limited;
 
     try {
+      await this.process?.ensureRunning();
+
       const url = new URL('/search', this.options.baseUrl);
       url.searchParams.set('q', input.query);
       url.searchParams.set('format', 'json');
@@ -163,8 +167,7 @@ export class SearxngSearchService {
       const oldest = requests[0] ?? now;
       return {
         status: 'rate_limited',
-        retryAfterMs:
-          oldest + this.options.perChatRateLimit.windowMs - now,
+        retryAfterMs: oldest + this.options.perChatRateLimit.windowMs - now,
       };
     }
 

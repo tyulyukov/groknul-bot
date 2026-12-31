@@ -113,6 +113,8 @@ export class LocalMediaProcessor implements MediaProcessorLike {
   }
 
   async transcribe(media: DownloadedTelegramMedia): Promise<string> {
+    if (!(await this.hasAudioStream(media.localPath))) return '';
+
     const { stdout } = await execFileAsync(
       this.options.whisperPythonPath,
       [this.options.whisperScriptPath, media.localPath],
@@ -189,6 +191,25 @@ export class LocalMediaProcessor implements MediaProcessorLike {
         ),
       ),
     );
+  }
+
+  private async hasAudioStream(localPath: string): Promise<boolean> {
+    const { stdout } = await execFileAsync(
+      this.options.ffprobePath,
+      [
+        '-v',
+        'error',
+        '-select_streams',
+        'a',
+        '-show_entries',
+        'stream=index',
+        '-of',
+        'csv=p=0',
+        localPath,
+      ],
+      { timeout: Math.min(this.options.ffmpegTimeoutMs, 10_000) },
+    );
+    return stdout.trim().length > 0;
   }
 
   private async probeDuration(localPath: string): Promise<number | null> {

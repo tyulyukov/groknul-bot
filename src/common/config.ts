@@ -47,6 +47,7 @@ export interface Config {
     devicePollMaxMs: number;
   };
   searxng: {
+    pythonPath?: string;
     baseUrl: string;
     timeoutMs: number;
     maxResults: number;
@@ -82,8 +83,9 @@ export interface Config {
     ffprobePath: string;
     ffmpegTimeoutMs: number;
   };
-  mongodb: {
-    uri: string;
+  database: {
+    path: string;
+    importMongoUri?: string;
   };
 }
 
@@ -199,6 +201,7 @@ export const createConfig = (env: EnvSource): Config => ({
     ),
   },
   searxng: {
+    pythonPath: env.SEARXNG_PYTHON_PATH,
     baseUrl: env.SEARXNG_BASE_URL || 'http://127.0.0.1:8080',
     timeoutMs: parseInteger(env, 'SEARXNG_TIMEOUT_MS', 8000),
     maxResults: parseInteger(env, 'SEARXNG_MAX_RESULTS', 5),
@@ -245,8 +248,9 @@ export const createConfig = (env: EnvSource): Config => ({
     ffprobePath: env.FFPROBE_PATH || 'ffprobe',
     ffmpegTimeoutMs: parseInteger(env, 'FFMPEG_TIMEOUT_MS', 60_000),
   },
-  mongodb: {
-    uri: getRequiredEnvVar(env, 'MONGODB_URI'),
+  database: {
+    path: env.SQLITE_PATH || '/data/groknul.db',
+    importMongoUri: env.MONGODB_URI,
   },
 });
 

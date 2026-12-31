@@ -56,7 +56,7 @@ export class RuntimeCodexOAuthStatusProvider
   }
 
   // Fallback paths for an external Codex CLI install (not the bot's own
-  // credentials, which now live in MongoDB).
+  // credentials, which now live in SQLite).
   private authFilePaths(): string[] {
     const explicitAuthFile =
       this.env.CODEX_AUTH_FILE?.trim() || this.env.CODEX_AUTH_FILE_PATH?.trim();

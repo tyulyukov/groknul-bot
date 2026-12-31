@@ -1,15 +1,16 @@
+import { setTimeout as sleep } from 'node:timers/promises';
 import { Bot, Context, GrammyError, HttpError, session } from 'grammy';
 import { autoRetry } from '@grammyjs/auto-retry';
 import { hydrate, HydrateFlavor } from '@grammyjs/hydrate';
 import { parseMode } from '@grammyjs/parse-mode';
 import { run, sequentialize, type RunnerHandle } from '@grammyjs/runner';
-import { MongoDBAdapter } from '@grammyjs/storage-mongodb';
 import { apiThrottler } from '@grammyjs/transformer-throttler';
 import { config } from '../common/config.js';
 import logger from '../common/logger.js';
 import { database } from '../database/index.js';
 import { AiService } from './ai.service.js';
 import { databaseConnection } from '../database/connection.js';
+import { sqliteSessions } from '../database/session-storage.js';
 import { MessageOriginUser, Message as TelegramMessage } from 'grammy/types';
 import { MessageReaction } from '../database/models/Message.js';
 import { API_CONSTANTS } from 'grammy';
@@ -21,6 +22,7 @@ import { AgentResponseService } from './agent-response.service.js';
 import { AiClient } from './ai-client.service.js';
 import { ContextToolService } from './context-tool.service.js';
 import { RawTelegramApiClient } from './raw-telegram-api-client.service.js';
+import { SearxngProcess } from './searxng-process.service.js';
 import { SearxngSearchService } from './searxng-search.service.js';
 import { CodexAiClient } from './codex-ai-client.service.js';
 import { CodexOAuthService } from './codex-oauth.service.js';
@@ -41,6 +43,8 @@ interface SessionData {
   lastAmbientAt?: number;
   sinceAmbientCount: number;
 }
+
+const SHUTDOWN_DRAIN_MS = 25_000;
 
 type MyContext = HydrateFlavor<Context & { session: SessionData }>;
 
@@ -77,6 +81,8 @@ export class TelegramBotService {
   private readonly agentResponseService: AgentResponseService;
   private readonly mediaContextService: MediaContextService;
   private readonly codexOAuthStatus: RuntimeCodexOAuthStatusProvider;
+  private readonly searxngProcess?: SearxngProcess;
+  private readonly pending = new Set<Promise<unknown>>();
   private runnerHandle?: RunnerHandle;
   private botUsername: string = '';
 
@@ -106,19 +112,39 @@ export class TelegramBotService {
         maxTranscriptChars: config.media.maxTranscriptChars,
       },
     );
+    if (config.searxng.pythonPath) {
+      this.searxngProcess = new SearxngProcess(
+        config.searxng.baseUrl,
+        config.searxng.pythonPath,
+        ['-m', 'searx.webapp'],
+      );
+    }
     this.agentResponseService = new AgentResponseService(
       this.aiClient,
       this.aiService,
       this.contextToolService,
       new RawTelegramApiClient(config.telegram.apiKey),
-      new SearxngSearchService(config.searxng),
+      new SearxngSearchService(config.searxng, fetch, this.searxngProcess),
       this.codexOAuthStatus,
     );
     this.setupMiddleware();
     this.setupHandlers();
   }
 
+  private track<T>(work: Promise<T>): Promise<T> {
+    this.pending.add(work);
+    const done = () => this.pending.delete(work);
+    work.then(done, done);
+    return work;
+  }
+
+  private async drain(): Promise<void> {
+    while (this.pending.size > 0) await Promise.allSettled(this.pending);
+  }
+
   private async setupMiddleware(): Promise<void> {
+    this.bot.use((_, next) => this.track(next()));
+
     this.bot.api.config.use(autoRetry());
 
     this.bot.api.config.use(apiThrottler());
@@ -133,14 +159,10 @@ export class TelegramBotService {
       ),
     );
 
-    const adapter = new MongoDBAdapter({
-      collection: databaseConnection.getDb().collection('sessions'),
-    });
-
     this.bot.use(
       session({
         initial: (): SessionData => ({ messageCount: 0, sinceAmbientCount: 0 }),
-        storage: adapter,
+        storage: sqliteSessions<SessionData>(databaseConnection.getDb()),
       }),
     );
 
@@ -583,8 +605,10 @@ export class TelegramBotService {
     const chatId = ctx.chat.id;
 
     // Trigger background summarization maintenance after final message context is persisted.
-    this.ensureSummaries(chatId).catch((error) =>
-      logger.error({ error, chatId }, 'Failed to maintain summaries'),
+    this.track(
+      this.ensureSummaries(chatId).catch((error) =>
+        logger.error({ error, chatId }, 'Failed to maintain summaries'),
+      ),
     );
 
     if (this.shouldRespond(message, ctx.from.id)) {
@@ -975,6 +999,18 @@ export class TelegramBotService {
         this.bot.stop();
       }
     }
+
+    await Promise.race([
+      this.drain(),
+      sleep(SHUTDOWN_DRAIN_MS, undefined, { ref: false }),
+    ]);
+    if (this.pending.size > 0) {
+      logger.warn(
+        { pending: this.pending.size },
+        'Stopping with unfinished work',
+      );
+    }
+    this.searxngProcess?.stop();
   }
 
   getBot(): Bot<MyContext> {

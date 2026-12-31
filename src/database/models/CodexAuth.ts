@@ -1,25 +1,20 @@
-import { Collection } from 'mongodb';
+import type { Database as Sqlite } from 'bun:sqlite';
 
 export const CODEX_AUTH_DOCUMENT_ID = 'codex-oauth';
-
-export interface CodexAuthDocument {
-  _id: string;
-  data: Record<string, unknown>;
-  updatedAt: Date;
-}
 
 export class CodexAuthModel {
   private cached: Record<string, unknown> | null = null;
 
-  constructor(private collection: Collection<CodexAuthDocument>) {}
-
-  async createIndexes(): Promise<void> {
-    // Single fixed-key document keyed by _id; no secondary indexes needed.
-  }
+  constructor(private db: Sqlite) {}
 
   async get(): Promise<Record<string, unknown> | null> {
-    const doc = await this.collection.findOne({ _id: CODEX_AUTH_DOCUMENT_ID });
-    this.cached = doc?.data ?? null;
+    const row = this.db
+      .query<
+        { data: string },
+        [string]
+      >('SELECT data FROM codex_auth WHERE id = ?')
+      .get(CODEX_AUTH_DOCUMENT_ID);
+    this.cached = row ? JSON.parse(row.data) : null;
     return this.cached;
   }
 
@@ -28,19 +23,21 @@ export class CodexAuthModel {
   }
 
   async save(data: Record<string, unknown>): Promise<void> {
-    await this.collection.updateOne(
-      { _id: CODEX_AUTH_DOCUMENT_ID },
-      { $set: { data, updatedAt: new Date() } },
-      { upsert: true },
-    );
+    this.db
+      .query(
+        `INSERT INTO codex_auth (id, data, updated_at) VALUES (?, ?, ?)
+         ON CONFLICT (id) DO UPDATE SET
+           data = excluded.data, updated_at = excluded.updated_at`,
+      )
+      .run(CODEX_AUTH_DOCUMENT_ID, JSON.stringify(data), Date.now());
     this.cached = data;
   }
 
   async delete(): Promise<boolean> {
-    const result = await this.collection.deleteOne({
-      _id: CODEX_AUTH_DOCUMENT_ID,
-    });
+    const { changes } = this.db
+      .query('DELETE FROM codex_auth WHERE id = ?')
+      .run(CODEX_AUTH_DOCUMENT_ID);
     this.cached = null;
-    return result.deletedCount === 1;
+    return changes === 1;
   }
 }

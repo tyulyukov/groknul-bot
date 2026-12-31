@@ -1,60 +1,65 @@
-FROM node:22-bookworm-slim
+FROM oven/bun:1.4.5-debian AS builder
 
 RUN apt-get update \
   && apt-get install -y --no-install-recommends \
-    bash \
     build-essential \
     ca-certificates \
-    curl \
-    ffmpeg \
     git \
     libffi-dev \
-    libgomp1 \
     libssl-dev \
     libxslt1-dev \
-    python-is-python3 \
-    python3-babel \
     python3-dev \
     python3-venv \
     zlib1g-dev \
   && rm -rf /var/lib/apt/lists/*
 
-WORKDIR /opt
 RUN git clone --depth 1 https://github.com/searxng/searxng.git /opt/searxng \
   && python3 -m venv /opt/searxng-venv \
-  && /opt/searxng-venv/bin/pip install -U pip setuptools wheel \
-  && /opt/searxng-venv/bin/pip install -U pyyaml msgspec typing-extensions pybind11 \
+  && /opt/searxng-venv/bin/pip install --no-cache-dir -U pip setuptools wheel \
+  && /opt/searxng-venv/bin/pip install --no-cache-dir -U pyyaml msgspec typing-extensions pybind11 \
   && cd /opt/searxng \
-  && /opt/searxng-venv/bin/pip install --use-pep517 --no-build-isolation -e .
+  && /opt/searxng-venv/bin/pip install --no-cache-dir --use-pep517 --no-build-isolation -e . \
+  && /opt/searxng-venv/bin/python -m searx.version freeze
 
 ENV HF_HOME=/opt/whisper-cache
-ENV WHISPER_MODEL=base
-ENV WHISPER_DEVICE=cpu
-ENV WHISPER_COMPUTE_TYPE=int8
-ENV WHISPER_PYTHON_PATH=/opt/whisper-venv/bin/python
-
 RUN python3 -m venv /opt/whisper-venv \
-  && /opt/whisper-venv/bin/pip install -U pip setuptools wheel \
-  && /opt/whisper-venv/bin/pip install --no-cache-dir faster-whisper \
-  && /opt/whisper-venv/bin/python -c "import os; from faster_whisper import WhisperModel; WhisperModel(os.environ.get('WHISPER_MODEL', 'base'), device=os.environ.get('WHISPER_DEVICE', 'cpu'), compute_type=os.environ.get('WHISPER_COMPUTE_TYPE', 'int8'))"
+  && /opt/whisper-venv/bin/pip install --no-cache-dir -U pip setuptools wheel \
+  && /opt/whisper-venv/bin/pip install --no-cache-dir faster-whisper==1.2.1 'av<19' \
+  && /opt/whisper-venv/bin/python -c "from faster_whisper import WhisperModel; WhisperModel('base', device='cpu', compute_type='int8')"
 
 WORKDIR /app
-COPY package*.json ./
-RUN npm ci
+COPY package.json bun.lock ./
+RUN bun install --frozen-lockfile --production
 
-COPY . .
-RUN npm run build
+FROM oven/bun:1.4.5-debian
 
-ENV NODE_ENV=production
-ENV SEARXNG_BASE_URL=http://127.0.0.1:8080
-ENV SEARXNG_SETTINGS_PATH=/etc/searxng/settings.yml
-ENV SEARXNG_BIND_ADDRESS=127.0.0.1
-ENV SEARXNG_PORT=8080
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    ffmpeg \
+    libgomp1 \
+    libxslt1.1 \
+    python3 \
+  && rm -rf /var/lib/apt/lists/*
 
-RUN mkdir -p /etc/searxng \
-  && cp deploy/searxng/settings.yml /etc/searxng/settings.yml \
-  && chmod +x deploy/start.sh
+COPY --from=builder /opt /opt
+WORKDIR /app
+COPY --from=builder /app/node_modules ./node_modules
+COPY package.json tsconfig.json ./
+COPY src ./src
+COPY scripts ./scripts
+COPY deploy/searxng/settings.yml /etc/searxng/settings.yml
+
+ENV NODE_ENV=production \
+  HF_HOME=/opt/whisper-cache \
+  WHISPER_MODEL=base \
+  WHISPER_DEVICE=cpu \
+  WHISPER_COMPUTE_TYPE=int8 \
+  WHISPER_PYTHON_PATH=/opt/whisper-venv/bin/python \
+  SEARXNG_PYTHON_PATH=/opt/searxng-venv/bin/python \
+  SEARXNG_BASE_URL=http://127.0.0.1:8080 \
+  SEARXNG_SETTINGS_PATH=/etc/searxng/settings.yml
 
 EXPOSE 3000
 
-CMD ["./deploy/start.sh"]
+CMD ["bun", "src/app.ts"]

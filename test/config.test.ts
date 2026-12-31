@@ -5,7 +5,6 @@ import { createConfig } from '../src/common/config.js';
 const requiredEnv = {
   TELEGRAM_BOT_API_KEY: 'telegram-token',
   OPENROUTER_API_KEY: 'openrouter-token',
-  MONGODB_URI: 'mongodb://localhost:27017/groknul',
 };
 
 test('createConfig loads model names from env with production defaults', () => {

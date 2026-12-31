@@ -1,5 +1,5 @@
-import { Collection, CreateIndexesOptions, IndexSpecification } from 'mongodb';
-import logger from '../../common/logger.js';
+import type { Database as Sqlite } from 'bun:sqlite';
+import { newId, toDate, toMs, type Row } from '../connection.js';
 
 export interface Summary {
   _id?: string;
@@ -13,41 +13,28 @@ export interface Summary {
   updatedAt: Date;
 }
 
+const toSummary = (row: Row): Summary => ({
+  _id: row.id as string,
+  chatTelegramId: row.chat_telegram_id as number,
+  level: row.level as number,
+  index: row.idx as number,
+  summary: row.summary as string,
+  startSentAt: toDate(row.start_sent_at),
+  endSentAt: toDate(row.end_sent_at),
+  createdAt: toDate(row.created_at)!,
+  updatedAt: toDate(row.updated_at)!,
+});
+
 export class SummaryModel {
-  constructor(private collection: Collection<Summary>) {}
-
-  async createIndexes(): Promise<void> {
-    const indexDefinitions: {
-      keys: IndexSpecification;
-      options?: CreateIndexesOptions;
-      description: string;
-    }[] = [
-      {
-        keys: { chatTelegramId: 1, level: 1, index: 1 },
-        options: { unique: true },
-        description: 'Unique summary per chat/level/index',
-      },
-      {
-        keys: { chatTelegramId: 1, level: 1 },
-        description: 'Lookup summaries by chat and level',
-      },
-    ];
-
-    for (const def of indexDefinitions) {
-      try {
-        await this.collection.createIndex(def.keys, def.options);
-        logger.info(`Created Summary index successfully: ${def.description}`);
-      } catch (error) {
-        logger.error(
-          error,
-          `Summary index creation failed (may already exist): ${def.description}`,
-        );
-      }
-    }
-  }
+  constructor(private db: Sqlite) {}
 
   async getCount(chatTelegramId: number, level: number): Promise<number> {
-    return this.collection.countDocuments({ chatTelegramId, level });
+    return this.db
+      .query<{ n: number }, number[]>(
+        `SELECT count(*) AS n FROM summaries
+         WHERE chat_telegram_id = ? AND level = ?`,
+      )
+      .get(chatTelegramId, level)!.n;
   }
 
   async exists(
@@ -55,18 +42,19 @@ export class SummaryModel {
     level: number,
     index: number,
   ): Promise<boolean> {
-    const doc = await this.collection.findOne({ chatTelegramId, level, index });
-    return !!doc;
+    return !!this.db
+      .query(
+        `SELECT 1 FROM summaries
+         WHERE chat_telegram_id = ? AND level = ? AND idx = ?`,
+      )
+      .get(chatTelegramId, level, index);
   }
 
   async getByLevelAscending(
     chatTelegramId: number,
     level: number,
   ): Promise<Summary[]> {
-    return this.collection
-      .find({ chatTelegramId, level })
-      .sort({ index: 1 })
-      .toArray();
+    return this.getRangeByLevelAscending(chatTelegramId, level, 0, -1);
   }
 
   async getRangeByLevelAscending(
@@ -75,35 +63,40 @@ export class SummaryModel {
     skip: number,
     limit: number,
   ): Promise<Summary[]> {
-    return this.collection
-      .find({ chatTelegramId, level })
-      .sort({ index: 1 })
-      .skip(skip)
-      .limit(limit)
-      .toArray();
+    return this.db
+      .query<Row, number[]>(
+        `SELECT * FROM summaries WHERE chat_telegram_id = ? AND level = ?
+         ORDER BY idx LIMIT ? OFFSET ?`,
+      )
+      .all(chatTelegramId, level, limit, skip)
+      .map(toSummary);
   }
 
-  async upsertSummary(doc: Omit<Summary, '_id' | 'createdAt' | 'updatedAt'>): Promise<void> {
-    const now = new Date();
-    await this.collection.updateOne(
-      { chatTelegramId: doc.chatTelegramId, level: doc.level, index: doc.index },
-      {
-        $set: {
-          summary: doc.summary,
-          startSentAt: doc.startSentAt,
-          endSentAt: doc.endSentAt,
-          updatedAt: now,
-        },
-        $setOnInsert: {
-          chatTelegramId: doc.chatTelegramId,
-          level: doc.level,
-          index: doc.index,
-          createdAt: now,
-        },
-      },
-      { upsert: true },
-    );
+  async upsertSummary(
+    doc: Omit<Summary, '_id' | 'createdAt' | 'updatedAt'>,
+  ): Promise<void> {
+    const now = Date.now();
+    this.db
+      .query(
+        `INSERT INTO summaries (id, chat_telegram_id, level, idx, summary,
+           start_sent_at, end_sent_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT (chat_telegram_id, level, idx) DO UPDATE SET
+           summary = excluded.summary,
+           start_sent_at = excluded.start_sent_at,
+           end_sent_at = excluded.end_sent_at,
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        newId(),
+        doc.chatTelegramId,
+        doc.level,
+        doc.index,
+        doc.summary,
+        toMs(doc.startSentAt),
+        toMs(doc.endSentAt),
+        now,
+        now,
+      );
   }
 }
-
-

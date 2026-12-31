@@ -40,7 +40,7 @@ export interface CodexAuthFile {
 }
 
 /**
- * Durable store for the Codex OAuth credential blob. Backed by MongoDB in
+ * Durable store for the Codex OAuth credential blob. Backed by SQLite in
  * production so credentials survive container redeploys; tests inject an
  * in-memory implementation.
  */
@@ -69,7 +69,7 @@ class DatabaseCodexCredentialStore implements CodexCredentialStore {
   }
 
   describe(): string {
-    return 'MongoDB (codexauth)';
+    return 'SQLite (codex_auth)';
   }
 }
 
